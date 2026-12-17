@@ -1,0 +1,111 @@
+robot:
+  name: so101_follower
+  # Update to your own USB serial adapter (e.g. ls -l /dev/serial/by-id/)
+  port: /dev/serial/by-id/usb-1a86_USB_Single_Serial_YOUR_SERIAL-if00
+  urdf: assets/so101_new_calib.urdf
+  calibration_file: calibration/so101_follower.json
+  default_zero_ticks:
+    shoulder_pan: 2048
+    shoulder_lift: 2048
+    elbow_flex: 2048
+    wrist_flex: 2048
+    wrist_roll: 2048
+    gripper: 2048
+cameras:
+  cam_head:
+    label: Top View 1 (overhead workspace camera)
+    # Use /dev/v4l/by-path/... if two USB cameras share identical serial numbers
+    device: /dev/v4l/by-path/platform-3610000.usb-usb-0:4.3:1.0-video-index0
+    width: 640
+    height: 480
+    calibrated: true
+    intrinsics:
+      fx: 800.0
+      fy: 800.0
+      cx: 320.0
+      cy: 240.0
+    extrinsics_base_T_cam:
+      position_m:
+      - 0.1788
+      - -0.1944
+      - 0.6175
+      rpy_rad:
+      - 3.1297
+      - 0.1368
+      - -1.2096
+      matrix_4x4:
+      - - 0.35005
+        - -0.93485
+        - -0.05928
+        - 0.17876
+      - - -0.92675
+        - -0.35484
+        - 0.12337
+        - -0.19443
+      - - -0.13637
+        - 0.01175
+        - -0.99059
+        - 0.61751
+      - - 0.0
+        - 0.0
+        - 0.0
+        - 1.0
+      convention: 'p_base = base_T_cam @ p_cam (OpenCV optical frame: +x right, +y
+        down, +z forward)'
+    table_z_m: -0.0047
+  cam_wrist:
+    label: Wrist Camera (mounted above gripper)
+    device: /dev/v4l/by-path/platform-3610000.usb-usb-0:4.1:1.0-video-index0
+    width: 640
+    height: 480
+    calibrated: false
+    intrinsics:
+      fx: 550.0
+      fy: 550.0
+      cx: 320.0
+      cy: 240.0
+    extrinsics_ee_T_cam:
+      position_m:
+      - 0.0
+      - 0.04
+      - 0.04
+      rpy_rad:
+      - 0.0
+      - 0.0
+      - 0.0
+safety:
+  workspace_min_xyz:
+  - 0.05
+  - -0.28
+  - 0.002
+  workspace_max_xyz:
+  - 0.38
+  - 0.28
+  - 0.35
+  min_z_table_m: 0.002
+  max_joint_step_deg_per_tick: 5.0
+  max_ticks_per_decision: 20
+  control_hz: 20.0
+  # Optional Tier 1-3 hardware safety guardrails (calibrated camera & base safety above untouched)
+  gravity_sag_margin_m: 0.002
+  safe_transit_z_m: 0.08
+  max_ticks_transit: 60
+  max_ik_pos_err_mm: 5.0
+  max_ik_ori_err_deg: 15.0
+  max_ik_ori_err_deg_high_z: 45.0
+  high_z_ori_threshold_m: 0.10
+  min_bus_voltage_v: 10.5
+  max_tracking_err_deg: 15.0
+  tracking_fault_consecutive_ticks: 2
+  gripper_stall_load: 350
+  gripper_backoff_ticks: 20
+  gripper_settle_timeout_s: 1.2
+  contact_barrier_z_m: 0.05
+  max_capture_vel_deg_s: 10.0
+  commit_max_drift_mm: 20.0
+pipeline:
+  default_tier: 3
+  grid_spacing_m: 0.05
+  depth_jpeg_quality: 80
+  gpu_preramp_target_mhz: 1200
+  gpu_preramp_max_ms: 280

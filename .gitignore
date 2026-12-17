@@ -1,6 +1,9 @@
 __pycache__/
 *.py[cod]
+*.bak_pre_opt
 .venv/
 .DS_Store
 .env
 .env.*
+real_so101/runs/
+real_so101/calibration/

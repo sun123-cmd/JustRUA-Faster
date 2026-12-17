@@ -1,0 +1,593 @@
+--- a/policy/GPT_6_Astra_Direct_EEF/inspect/deploy.py
++++ b/policy/GPT_6_Astra_Direct_EEF/inspect/deploy.py
+@@ -4,7 +4,10 @@
+ 
+ import json
+ import os
++import time
+ from collections.abc import Callable, Mapping
++from concurrent.futures import Future, ThreadPoolExecutor
++from dataclasses import replace
+ from pathlib import Path
+ from typing import Any
+ from xml.etree import ElementTree
+@@ -432,7 +435,14 @@
+         return None
+ 
+ 
+-def _write_transcript(
++def _env_flag(env: Mapping[str, str], name: str, default: bool) -> bool:
++    raw = env.get(name)
++    if raw is None or not str(raw).strip():
++        return default
++    return str(raw).strip().lower() not in {"0", "false", "off", "no"}
++
++
++def _build_transcript_snapshot(
+     policy: JointAgentPolicy | None,
+     task_env: Any,
+     env: Mapping[str, str],
+@@ -443,16 +453,15 @@
+     instruction: str | None = None,
+     turns: list[dict[str, Any]] | None = None,
+     in_progress: bool = False,
+-) -> None:
++) -> tuple[Path, dict[str, Any]] | None:
+     directory = env.get("L4_INSPECT_TRACE_DIR")
+     if not directory:
+-        return
++        return None
+     run_id = env.get("ROBODOJO_RUN_ID", "l4-inspect")
+     layout_id: int | None = None
+     if policy is not None and hasattr(policy, "audit_config"):
+         layout_id = policy.audit_config().get("scene", {}).get("init_seed")
+     path = _transcript_path(directory, run_id, layout_id)
+-    path.parent.mkdir(parents=True, exist_ok=True)
+     secrets = _transcript_secrets(env)
+     if policy is None or not hasattr(policy, "audit_config"):
+         result = _sanitize_for_transcript(
+@@ -474,10 +483,10 @@
+             },
+             secrets,
+         )
+-        _write_json_atomically(path, result)
+-        return
++        return path, result
+     policy_config = policy.audit_config()
+     layout_id = policy_config.get("scene", {}).get("init_seed")
++    path = _transcript_path(directory, run_id, layout_id)
+     result = _sanitize_for_transcript(
+         {
+             "schema_version": SCHEMA_VERSION,
+@@ -498,7 +507,103 @@
+         },
+         secrets,
+     )
+-    _write_json_atomically(path, result)
++    return path, result
++
++
++def _write_transcript_snapshot(path: Path, payload: Mapping[str, Any]) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    _write_json_atomically(path, payload)
++
++
++def _write_transcript(
++    policy: JointAgentPolicy | None,
++    task_env: Any,
++    env: Mapping[str, str],
++    *,
++    termination_reason: str | None,
++    failure_kind: str | None,
++    error_message: str | None = None,
++    instruction: str | None = None,
++    turns: list[dict[str, Any]] | None = None,
++    in_progress: bool = False,
++) -> None:
++    snapshot = _build_transcript_snapshot(
++        policy,
++        task_env,
++        env,
++        termination_reason=termination_reason,
++        failure_kind=failure_kind,
++        error_message=error_message,
++        instruction=instruction,
++        turns=turns,
++        in_progress=in_progress,
++    )
++    if snapshot is None:
++        return
++    path, result = snapshot
++    _write_transcript_snapshot(path, result)
++
++
++def _write_latency_summary(
++    summary: Mapping[str, Any],
++    task_env: Any,
++    env: Mapping[str, str],
++) -> None:
++    """Persist per-episode latency summary to trace_dir and/or task_env.save_dir."""
++    run_id = env.get("ROBODOJO_RUN_ID", "l4-inspect")
++    layout_id = summary.get("layout_id")
++    trace_dir = env.get("L4_INSPECT_TRACE_DIR")
++    if trace_dir:
++        trace_path = _transcript_path(trace_dir, run_id, layout_id).parent / "latency_summary.json"
++        trace_path.parent.mkdir(parents=True, exist_ok=True)
++        _write_json_atomically(trace_path, summary)
++    save_dir = getattr(task_env, "save_dir", None)
++    if save_dir:
++        save_root = Path(save_dir)
++        save_root.mkdir(parents=True, exist_ok=True)
++        layout_tag = f"layout-{layout_id}" if layout_id is not None else "layout-unknown"
++        _write_json_atomically(save_root / f"latency_summary_{layout_tag}.json", summary)
++        agg_path = save_root / "latency_summary.json"
++        episodes: list[dict[str, Any]] = []
++        if agg_path.is_file():
++            try:
++                existing = json.loads(agg_path.read_text(encoding="utf-8"))
++                if isinstance(existing, dict) and isinstance(existing.get("episodes"), list):
++                    episodes = [e for e in existing["episodes"] if isinstance(e, dict)]
++            except Exception:
++                episodes = []
++        episodes = [e for e in episodes if not (layout_id is not None and e.get("layout_id") == layout_id)]
++        episodes.append(dict(summary))
++        avg_keys = (
++            "startup_s",
++            "obs_s",
++            "act_s",
++            "depth_s",
++            "llm_api_s",
++            "curobo_plan_s",
++            "sim_step_s",
++            "io_wait_s",
++            "total_episode_s",
++            "active_episode_s",
++            "turns",
++            "llm_calls",
++        )
++        avg: dict[str, float] = {}
++        for key in avg_keys:
++            vals = [float(e[key]) for e in episodes if isinstance(e.get(key), (int, float))]
++            if vals:
++                avg[key] = round(float(np.mean(vals)), 3)
++        succ_vals = [e["success"] for e in episodes if isinstance(e.get("success"), bool)]
++        agg_payload = {
++            "task": summary.get("task"),
++            "run_id": run_id,
++            "num_episodes": len(episodes),
++            "success_count": sum(1 for v in succ_vals if v),
++            "success_rate": round(sum(1 for v in succ_vals if v) / len(succ_vals), 4) if succ_vals else None,
++            "avg": avg,
++            "episodes": episodes,
++        }
++        _write_json_atomically(agg_path, agg_payload)
+ 
+ 
+ def _write_probe_report(
+@@ -528,6 +633,7 @@
+     policy_factory: Callable[..., JointAgentPolicy] | None = None,
+ ) -> None:
+     del model_client  # L4 inspect serves no VLA
++    episode_t0 = time.monotonic()
+     env = dict(os.environ)
+     trace_dir = env.get("L4_INSPECT_TRACE_DIR")
+     if not trace_dir:
+@@ -536,6 +642,9 @@
+             "for this episode",
+             flush=True,
+         )
++    reuse_last_obs = _env_flag(env, "JUSTRUA_REUSE_LAST_OBS", True)
++    async_io = _env_flag(env, "JUSTRUA_ASYNC_IO", True)
++
+     policy: JointAgentPolicy | None = None
+     policy_step = 0
+     stopped = False
+@@ -543,33 +652,120 @@
+     failure_kind: str | None = None
+     infrastructure_error: InfrastructureFailure | None = None
+     turns: list[dict[str, Any]] = []
++    turn_latencies: list[dict[str, Any]] = []
+     instruction: str | None = None
+     recorder: LiveFrameRecorder | None = None
++    startup_s = 0.0
++    total_io_wait_s = 0.0
++    last_layout_id: int | None = None
++
++    io_executor: ThreadPoolExecutor | None = (
++        ThreadPoolExecutor(max_workers=1, thread_name_prefix="l4-inspect-io")
++        if async_io
++        else None
++    )
++    pending_record_futures: list[Future[Any]] = []
++    transcript_future: Future[Any] | None = None
++    max_pending_records = 64
++
++    def submit_record(images: Mapping[str, Any], *, step: int) -> float:
++        nonlocal total_io_wait_s
++        if recorder is None or not recorder.enabled or not images:
++            return 0.0
++        t0 = time.monotonic()
++        if io_executor is None:
++            recorder.record(images, step=step)
++            dt = time.monotonic() - t0
++            total_io_wait_s += dt
++            return dt
++        # Prune completed futures and bound memory if disk stalls.
++        pending_record_futures[:] = [f for f in pending_record_futures if not f.done()]
++        while len(pending_record_futures) >= max_pending_records:
++            oldest = pending_record_futures.pop(0)
++            try:
++                oldest.result()
++            except Exception as error:
++                print(f"[L4 inspect] live frame worker error: {error}", flush=True)
++        copied = {k: np.asarray(v).copy() for k, v in images.items()}
++
++        def _do_record(
++            rec: LiveFrameRecorder = recorder,
++            imgs: dict[str, Any] = copied,
++            st: int = step,
++        ) -> None:
++            rec.record(imgs, step=st)
++
++        pending_record_futures.append(io_executor.submit(_do_record))
++        dt = time.monotonic() - t0
++        total_io_wait_s += dt
++        return dt
+ 
+-    def flush_transcript() -> None:
++    def flush_transcript() -> float:
+         """Publish the transcript mid-episode so the console can follow along.
+ 
+         Without this the file appears only in the `finally` block, and a running
+         job has nothing structured on disk to read. A flush that fails must not
+         end an episode that is otherwise fine.
+         """
++        nonlocal transcript_future, total_io_wait_s
+         if not trace_dir:
+-            return
++            return 0.0
++        t0 = time.monotonic()
+         try:
+-            _write_transcript(
+-                policy,
+-                TASK_ENV,
+-                env,
+-                termination_reason=None,
+-                failure_kind=None,
+-                instruction=instruction,
+-                turns=turns,
+-                in_progress=True,
+-            )
++            if io_executor is not None:
++                if transcript_future is not None and not transcript_future.done():
++                    return 0.0
++                snapshot = _build_transcript_snapshot(
++                    policy,
++                    TASK_ENV,
++                    env,
++                    termination_reason=None,
++                    failure_kind=None,
++                    instruction=instruction,
++                    turns=turns,
++                    in_progress=True,
++                )
++                if snapshot is not None:
++                    path, payload = snapshot
++
++                    def _do_flush(p: Path = path, data: Mapping[str, Any] = payload) -> None:
++                        try:
++                            _write_transcript_snapshot(p, data)
++                        except (Exception, InfrastructureFailure) as err:
++                            print(f"[L4 inspect] transcript flush failed: {err}", flush=True)
++
++                    transcript_future = io_executor.submit(_do_flush)
++            else:
++                _write_transcript(
++                    policy,
++                    TASK_ENV,
++                    env,
++                    termination_reason=None,
++                    failure_kind=None,
++                    instruction=instruction,
++                    turns=turns,
++                    in_progress=True,
++                )
+         except (Exception, InfrastructureFailure) as error:
+             print(f"[L4 inspect] transcript flush failed: {error}", flush=True)
++        dt = time.monotonic() - t0
++        total_io_wait_s += dt
++        return dt
++
++    def drain_io() -> None:
++        nonlocal io_executor, total_io_wait_s
++        if io_executor is None:
++            return
++        t0 = time.monotonic()
++        executor = io_executor
++        io_executor = None
++        try:
++            executor.shutdown(wait=True)
++        finally:
++            total_io_wait_s += time.monotonic() - t0
+ 
+     try:
++        startup_t0 = time.monotonic()
+         validate_rgb_only_depth(env)
+         action_spec = _action_spec(TASK_ENV)
+         if env.get("L4_INSPECT_EMBODIMENT_PROBE") == "1":
+@@ -590,16 +786,50 @@
+                 task_env=TASK_ENV,
+             )
+         )
++        startup_s = time.monotonic() - startup_t0
++
++        cached_obs: Observation | None = None
++        cached_obs_env_step: int | None = None
++        cached_obs_frame_start: dict[str, int] = {}
++        cached_obs_frame_end: dict[str, int] = {}
++
+         while not TASK_ENV.is_episode_end():
+-            observation_frame_start = video_frame_counts(TASK_ENV)
+-            observation = _observation(TASK_ENV, policy_step)
+-            observation_frame_end = video_frame_counts(TASK_ENV)
++            turn_t0 = time.monotonic()
++            turn_io_s = 0.0
++
++            obs_t0 = time.monotonic()
++            cur_env_step = env_step(TASK_ENV)
++            can_reuse = (
++                reuse_last_obs
++                and cached_obs is not None
++                and cached_obs_env_step == cur_env_step
++            )
++            if can_reuse:
++                assert cached_obs is not None
++                observation = replace(
++                    cached_obs,
++                    step=policy_step,
++                    remaining_steps=_remaining_env_steps(TASK_ENV),
++                )
++                observation_frame_start = cached_obs_frame_start
++                observation_frame_end = cached_obs_frame_end
++                obs_reused = True
++            else:
++                observation_frame_start = video_frame_counts(TASK_ENV)
++                observation = _observation(TASK_ENV, policy_step)
++                observation_frame_end = video_frame_counts(TASK_ENV)
++                obs_reused = False
++            cached_obs = None
++            turn_obs_s = time.monotonic() - obs_t0
++
+             instruction = observation.instruction
++            if isinstance(observation.extra, Mapping) and observation.extra.get("layout_id") is not None:
++                last_layout_id = int(observation.extra["layout_id"])
+             if policy_step == 0:
+                 policy.prepare(observation)
+                 recorder = _live_frame_recorder(trace_dir, env, policy)
+-            if recorder is not None:
+-                recorder.record(observation.images, step=policy_step)
++            if recorder is not None and not obs_reused:
++                turn_io_s += submit_record(observation.images, step=policy_step)
+             transcript_before = (
+                 len(policy.transcript())
+                 if hasattr(policy, "transcript") and policy.transcript() is not None
+@@ -615,6 +845,7 @@
+                     include_frame=True,
+                 ),
+             }
++            act_t0 = time.monotonic()
+             try:
+                 chunk = policy.act(observation)
+             except (Exception, InfrastructureFailure) as error:
+@@ -634,6 +865,7 @@
+                     }
+                 )
+                 raise
++            turn_act_s = time.monotonic() - act_t0
+             policy_step += 1
+             calls = (
+                 policy.transcript()[transcript_before:]
+@@ -644,14 +876,21 @@
+             env_step_start = env_step(TASK_ENV)
+             played = 0
+             episode_end_mid_chunk = False
++            last_executed_obs: Observation | None = None
++            last_step_frame_start: dict[str, int] = {}
++            last_step_frame_end: dict[str, int] = {}
++            step_t0 = time.monotonic()
+             for action in chunk.actions:
+                 TASK_ENV.take_action(dict(action.data))
+                 played += 1
+                 # RoboDojo appends the official mp4 only inside get_obs. Flush
+                 # after every waypoint so interpolated motion is visible.
++                last_step_frame_start = video_frame_counts(TASK_ENV)
+                 executed = _observation(TASK_ENV, observation.step)
++                last_step_frame_end = video_frame_counts(TASK_ENV)
++                last_executed_obs = executed
+                 if recorder is not None:
+-                    recorder.record(executed.images, step=observation.step)
++                    turn_io_s += submit_record(executed.images, step=observation.step)
+                 if action.meta.get("request_stop"):
+                     stopped = True
+                     reason = action.meta.get("stop_reason")
+@@ -665,6 +904,20 @@
+                     episode_end_mid_chunk = played < len(chunk.actions)
+                     break
+             policy.confirm_executed(played)
++            turn_sim_step_s = time.monotonic() - step_t0
++
++            if (
++                reuse_last_obs
++                and last_executed_obs is not None
++                and played > 0
++                and not stopped
++                and not episode_end_mid_chunk
++            ):
++                cached_obs = last_executed_obs
++                cached_obs_env_step = env_step(TASK_ENV)
++                cached_obs_frame_start = last_step_frame_start
++                cached_obs_frame_end = last_step_frame_end
++
+             execution_frame_end = video_frame_counts(TASK_ENV)
+             decision = dict(chunk.meta.get("trace") or {})
+             turns.append(
+@@ -689,7 +942,51 @@
+                     },
+                 }
+             )
+-            flush_transcript()
++            turn_io_s += flush_transcript()
++
++            # Collect per-turn policy + runner latency metrics gracefully.
++            pm = getattr(policy, "last_turn_metrics", None)
++            if not isinstance(pm, Mapping):
++                pm = {}
++            obs_obj = getattr(policy, "observer", None)
++            ot = getattr(obs_obj, "last_timings", None)
++            if not isinstance(ot, Mapping):
++                ot = {}
++            depth_s = pm.get("obs_depth_s")
++            if depth_s is None:
++                depth_s = ot.get("depth_total_s")
++            turn_total_s = time.monotonic() - turn_t0
++            turn_latencies.append(
++                {
++                    "turn": observation.step,
++                    "obs_reused": obs_reused,
++                    "queued_waypoint": bool(pm.get("queued_waypoint", False)),
++                    "obs_s": round(turn_obs_s, 3),
++                    "act_s": round(turn_act_s, 3),
++                    "depth_s": round(float(depth_s), 3) if isinstance(depth_s, (int, float)) else None,
++                    "llm_api_s": (
++                        round(float(pm["llm_api_s"]), 3)
++                        if isinstance(pm.get("llm_api_s"), (int, float))
++                        else None
++                    ),
++                    "curobo_plan_s": (
++                        round(float(pm["curobo_plan_s"]), 3)
++                        if isinstance(pm.get("curobo_plan_s"), (int, float))
++                        else None
++                    ),
++                    "sim_step_s": round(turn_sim_step_s, 3),
++                    "io_wait_s": round(turn_io_s, 3),
++                    "turn_total_s": round(turn_total_s, 3),
++                    "planned_steps": int(
++                        pm.get("planned_steps", decision.get("planned_waypoints", len(chunk.actions)))
++                    ),
++                    "executed_steps": int(pm.get("executed_steps", played)),
++                    "prompt_tokens": pm.get("prompt_tokens"),
++                    "cached_tokens": pm.get("cached_tokens"),
++                    "reasoning_tokens": pm.get("reasoning_tokens"),
++                    "native_tool_calls": pm.get("native_tool_calls"),
++                }
++            )
+             if stopped:
+                 break
+     except CapabilityFailure as error:
+@@ -709,6 +1006,8 @@
+     finally:
+         finalize_error: BaseException | None = None
+         try:
++            # Always drain background frame/transcript I/O before finalization.
++            drain_io()
+             if infrastructure_error is None:
+                 if stopped or not TASK_ENV.is_episode_end():
+                     _mark_incomplete_episode_failed(TASK_ENV)
+@@ -731,11 +1030,89 @@
+                 )
+             if infrastructure_error is None and policy is not None:
+                 print(f"[L4 inspect] {policy.calls} llm calls", flush=True)
++            # Emit structured per-episode latency summary (never fail episode on summary I/O).
++            try:
++                layout_id = last_layout_id
++                if policy is not None and hasattr(policy, "audit_config"):
++                    cfg_layout = policy.audit_config().get("scene", {}).get("init_seed")
++                    if cfg_layout is not None:
++                        layout_id = cfg_layout
++                official_success = [bool(x) for x in getattr(TASK_ENV, "success", [])]
++                sum_obs_s = sum(float(t["obs_s"]) for t in turn_latencies)
++                sum_act_s = sum(float(t["act_s"]) for t in turn_latencies)
++                sum_depth_s = sum(float(t["depth_s"]) for t in turn_latencies if isinstance(t.get("depth_s"), (int, float)))
++                sum_llm_s = sum(float(t["llm_api_s"]) for t in turn_latencies if isinstance(t.get("llm_api_s"), (int, float)))
++                sum_plan_s = sum(float(t["curobo_plan_s"]) for t in turn_latencies if isinstance(t.get("curobo_plan_s"), (int, float)))
++                sum_sim_s = sum(float(t["sim_step_s"]) for t in turn_latencies)
++                total_ep_s = time.monotonic() - episode_t0
++                reused_count = sum(1 for t in turn_latencies if t.get("obs_reused"))
++                summary = {
++                    "task": getattr(TASK_ENV, "task_name", None),
++                    "run_id": env.get("ROBODOJO_RUN_ID", "l4-inspect"),
++                    "layout_id": layout_id,
++                    "success": official_success[0] if official_success else None,
++                    "official_success": official_success,
++                    "termination_reason": termination_reason,
++                    "failure_kind": "infrastructure" if infrastructure_error is not None else failure_kind,
++                    "turns": len(turn_latencies),
++                    "llm_calls": getattr(policy, "calls", 0) if policy is not None else 0,
++                    "env_steps": env_step(TASK_ENV),
++                    "startup_s": round(startup_s, 3),
++                    "startup_detail": getattr(policy, "_startup_timings", None) if policy is not None else None,
++                    "obs_s": round(sum_obs_s, 3),
++                    "act_s": round(sum_act_s, 3),
++                    "depth_s": round(sum_depth_s, 3),
++                    "llm_api_s": round(sum_llm_s, 3),
++                    "curobo_plan_s": round(sum_plan_s, 3),
++                    "sim_step_s": round(sum_sim_s, 3),
++                    "io_wait_s": round(total_io_wait_s, 3),
++                    "total_episode_s": round(total_ep_s, 3),
++                    "active_episode_s": round(max(0.0, total_ep_s - startup_s), 3),
++                    "avg_turn_s": (
++                        round(float(np.mean([t["turn_total_s"] for t in turn_latencies])), 3)
++                        if turn_latencies
++                        else 0.0
++                    ),
++                    "obs_reused_turns": reused_count,
++                    "flags": {
++                        "reuse_last_obs": reuse_last_obs,
++                        "async_io": async_io,
++                        "parallel_startup": env.get("JUSTRUA_PARALLEL_STARTUP"),
++                        "skip_depthpro_verify": env.get("JUSTRUA_SKIP_DEPTHPRO_VERIFY"),
++                        "depthpro_gpu_preproc": env.get("JUSTRUA_DEPTHPRO_GPU_PREPROC"),
++                        "depthpro_batch": env.get("JUSTRUA_DEPTHPRO_BATCH"),
++                        "depthpro_dtype": env.get("JUSTRUA_DEPTHPRO_DTYPE"),
++                        "depth_format": env.get("JUSTRUA_DEPTH_FORMAT"),
++                        "depth_cameras": env.get("JUSTRUA_DEPTH_CAMERAS"),
++                        "control_cap": env.get("JUSTRUA_CONTROL_CAP"),
++                        "multi_waypoint": env.get("JUSTRUA_MULTI_WAYPOINT"),
++                        "compact_obs": env.get("JUSTRUA_COMPACT_OBS"),
++                        "effort": env.get("JUSTRUA_EFFORT"),
++                        "effort_routine": env.get("JUSTRUA_EFFORT_ROUTINE"),
++                        "enable_fast_mode": env.get("JUSTRUA_ENABLE_FAST_MODE"),
++                        "service_tier": env.get("JUSTRUA_SERVICE_TIER"),
++                    },
++                    "turns_detail": turn_latencies,
++                }
++                _write_latency_summary(summary, TASK_ENV, env)
++                print(
++                    f"[L4 inspect] latency summary (layout={layout_id} success={summary['success']}): "
++                    f"total={summary['total_episode_s']:.2f}s startup={summary['startup_s']:.2f}s "
++                    f"turns={summary['turns']} llm_calls={summary['llm_calls']} env_steps={summary['env_steps']} "
++                    f"act={summary['act_s']:.2f}s (depth={summary['depth_s']:.2f}s llm={summary['llm_api_s']:.2f}s "
++                    f"plan={summary['curobo_plan_s']:.2f}s) sim={summary['sim_step_s']:.2f}s "
++                    f"obs={summary['obs_s']:.2f}s io={summary['io_wait_s']:.2f}s reused_obs={reused_count}",
++                    flush=True,
++                )
++            except Exception as summary_error:
++                print(f"[L4 inspect] latency summary write failed: {summary_error}", flush=True)
+         # InfrastructureFailure is not an Exception, and a finalization step must
+         # not be able to escape and replace the error the episode already carries.
+         except (Exception, InfrastructureFailure) as error:
+             finalize_error = error
+             print(f"[L4 inspect] finalize error: {error}", flush=True)
++        finally:
++            drain_io()
+     if infrastructure_error is not None:
+         raise infrastructure_error
+     if finalize_error is not None:
+@@ -747,7 +1124,6 @@
+             f"{type(finalize_error).__name__}: {detail}"
+         )
+ 
+-
+ def eval_one_episode_batch(TASK_ENV: Any, model_client: Any) -> None:
+     num_envs = int(getattr(TASK_ENV, "num_envs", 1) or 1)
+     if num_envs > 1:

@@ -28,7 +28,9 @@ def attach(env):
         return env
     if env.num_envs != 1:
         raise ValueError('JustRUA uses one two-arm environment per process')
-    original_reset = env.reset
+    original_reset = getattr(env.reset, '_justrua_original_reset', env.reset)
+    if env.reset is not original_reset:
+        env.reset = original_reset
     original_capture_reset = env.capture_manager.reset
     original_observe = env.get_obs_batch
     original_close = env.close
@@ -80,6 +82,17 @@ def attach(env):
             # The native environment must still be closed if a sensor fails to detach.
             cleanup.callback(original_close, *args, **kwargs)
             hooks.close()
+
+        # RoboDojo reuses the same env instance across episodes (close -> reset).
+        # Install a one-shot reattach hook on reset with zero double-wrapping.
+        @functools.wraps(original_reset)
+        def reattach_on_reset(*reset_args, **reset_kwargs):
+            env.reset = original_reset
+            attach(env)
+            return env.reset(*reset_args, **reset_kwargs)
+
+        reattach_on_reset._justrua_original_reset = original_reset
+        env.reset = reattach_on_reset
 
     # Release resources and restore native methods on close or partial setup failure.
     try:

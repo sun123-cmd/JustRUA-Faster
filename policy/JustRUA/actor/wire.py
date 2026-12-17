@@ -4,7 +4,82 @@ import hashlib
 import json
 import re
 
-from XPolicyLab.utils.openai_responses import chat_messages_to_responses_input
+try:
+    from XPolicyLab.utils.openai_responses import chat_messages_to_responses_input
+except ImportError:
+    def _fallback_content_parts(content, *, role):
+        if content is None:
+            return ""
+        if isinstance(content, str):
+            return content
+        if not isinstance(content, list):
+            return str(content)
+        text_type = "output_text" if role == "assistant" else "input_text"
+        parts = []
+        for part in content:
+            if not isinstance(part, dict):
+                parts.append({"type": text_type, "text": str(part)})
+                continue
+            kind = part.get("type")
+            if kind == "text":
+                parts.append({"type": text_type, "text": part.get("text", "")})
+            elif kind == "image_url":
+                image_url = part.get("image_url")
+                url = image_url.get("url") if isinstance(image_url, dict) else image_url
+                image_part = {"type": "input_image", "image_url": str(url)}
+                detail = image_url.get("detail") if isinstance(image_url, dict) else None
+                if detail is not None:
+                    image_part["detail"] = detail
+                parts.append(image_part)
+            else:
+                parts.append(part)
+        return parts
+
+    def chat_messages_to_responses_input(messages, *, reasoning_store=None):
+        """Standalone fallback when XPolicyLab is not installed (e.g. real_so101)."""
+        items = []
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            role = message.get("role")
+            if role == "tool":
+                output = message.get("content")
+                if not isinstance(output, str):
+                    output = json.dumps(output, ensure_ascii=False, default=str)
+                items.append({
+                    "type": "function_call_output",
+                    "call_id": message.get("tool_call_id"),
+                    "output": output,
+                })
+                continue
+            if role == "assistant":
+                calls = []
+                for call in message.get("tool_calls") or []:
+                    if not isinstance(call, dict):
+                        continue
+                    function = call.get("function") or {}
+                    arguments = function.get("arguments")
+                    if not isinstance(arguments, str):
+                        arguments = json.dumps(arguments or {}, ensure_ascii=False, default=str)
+                    calls.append({
+                        "type": "function_call",
+                        "call_id": call.get("id"),
+                        "name": function.get("name") or call.get("name"),
+                        "arguments": arguments,
+                    })
+                content = message.get("content")
+                if content:
+                    items.append({
+                        "role": "assistant",
+                        "content": _fallback_content_parts(content, role="assistant"),
+                    })
+                items.extend(calls)
+                continue
+            items.append({
+                "role": role or "user",
+                "content": _fallback_content_parts(message.get("content"), role=str(role)),
+            })
+        return items
 
 from .runtime import MODEL
 

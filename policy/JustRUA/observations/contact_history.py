@@ -202,6 +202,19 @@ def _read_finger(view, dt, identity, transform=None):
     return row, centroid
 
 
+def _is_live_stage(stage):
+    if stage is None:
+        return False
+    try:
+        if not bool(stage):
+            return False
+        if hasattr(stage, "GetRootLayer") and not stage.GetRootLayer():
+            return False
+    except Exception:
+        return False
+    return True
+
+
 def _registration_paths(env):
     """Resolve collision actors for registration; never read object state.
 
@@ -212,10 +225,16 @@ def _registration_paths(env):
     this local list immediately after binding; identities are not telemetry.
     """
     from pxr import Usd, UsdPhysics
-    stage = getattr(env, "stage", None)
-    if stage is None:
-        stage = importlib.import_module("omni.usd").get_context().get_stage()
-    if stage is None:
+    stage = None
+    try:
+        ctx = importlib.import_module("omni.usd").get_context()
+        if ctx is not None:
+            stage = ctx.get_stage()
+    except Exception:
+        stage = None
+    if not _is_live_stage(stage):
+        stage = getattr(env, "stage", None)
+    if not _is_live_stage(stage):
         raise RuntimeError("USD stage unavailable")
     paths = set()
     for prim in Usd.PrimRange.Stage(stage, Usd.TraverseInstanceProxies()):

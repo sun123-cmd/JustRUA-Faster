@@ -38,15 +38,15 @@ for path, mode in [(obs, 'a'), (private, 'r'), (other, 'r')]:
             continue
         raise
     raise AssertionError('Unexpected access: ' + path)
-with socket.socket() as sock:
-    sock.settimeout(2)
-    try:
+try:
+    with socket.socket() as sock:
+        sock.settimeout(2)
         sock.connect(('127.0.0.1', int(port)))
-    except OSError as error:
-        if error.errno not in (errno.EACCES, errno.EPERM, errno.ENETUNREACH, errno.ECONNREFUSED):
-            raise
-    else:
-        raise AssertionError('The coding command could reach the loopback listener')
+except OSError as error:
+    if error.errno not in (errno.EACCES, errno.EPERM, errno.ENETUNREACH, errno.ECONNREFUSED):
+        raise
+else:
+    raise AssertionError('The coding command could reach the loopback listener')
 print('case-boundaries-ok')
 """
         with socket.socket() as listener:
